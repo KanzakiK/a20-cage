@@ -34,6 +34,7 @@ struct cg_server {
 	struct wl_list inhibitors;
 
 	enum cg_multi_output_mode output_mode;
+	bool starting_outputs;
 	struct wlr_output_layout *output_layout;
 	struct wlr_scene_output_layout *scene_output_layout;
 
@@ -41,6 +42,7 @@ struct cg_server {
 	/* Includes disabled outputs; depending on the output_mode
 	 * some outputs may be disabled. */
 	struct wl_list outputs; // cg_output::link
+	struct wl_event_source *pending_output_restore;
 	struct wl_listener new_output;
 	struct wl_listener output_layout_change;
 

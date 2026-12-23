@@ -570,11 +570,14 @@ main(int argc, char *argv[])
 		goto end;
 	}
 
+	server.starting_outputs = true;
 	if (!wlr_backend_start(server.backend)) {
 		wlr_log(WLR_ERROR, "Unable to start the wlroots backend");
 		ret = 1;
 		goto end;
 	}
+	server.starting_outputs = false;
+	output_select_initial(&server, getenv("A20_CAGE_OUTPUT"));
 
 	if (setenv("WAYLAND_DISPLAY", socket, true) < 0) {
 		wlr_log_errno(WLR_ERROR, "Unable to set WAYLAND_DISPLAY. Clients may not be able to connect");

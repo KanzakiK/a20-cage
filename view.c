@@ -50,6 +50,15 @@ void
 view_activate(struct cg_view *view, bool activate)
 {
 	view->impl->activate(view, activate);
+
+	/*
+	 * A game view can exit after the output size changed. Re-send the current
+	 * output size whenever a primary view becomes active so the client cannot
+	 * remain configured for the output it used before the game started.
+	 */
+	if (activate && view_is_primary(view)) {
+		view_position(view);
+	}
 }
 
 static bool
@@ -94,6 +103,15 @@ view_position(struct cg_view *view)
 	struct wlr_box layout_box;
 	wlr_output_layout_get_box(view->server->output_layout, NULL, &layout_box);
 
+	/*
+	 * During a single-CRTC hotplug there can be a short interval with no
+	 * active output in the layout. Do not send a bogus 0x0 configure; the
+	 * next output layout change will position every view again.
+	 */
+	if (wlr_box_empty(&layout_box)) {
+		return;
+	}
+
 	if (view_is_primary(view) || view_extends_output_layout(view, &layout_box)) {
 		view_maximize(view, &layout_box);
 	} else {
@@ -130,6 +148,7 @@ view_map(struct cg_view *view, struct wlr_surface *surface)
 		return;
 	}
 	view->scene_tree->node.data = view;
+	wlr_scene_node_raise_to_top(&view->scene_tree->node);
 
 	view->wlr_surface = surface;
 	surface->data = view;

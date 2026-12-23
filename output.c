@@ -13,6 +13,7 @@
 
 #include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
 #include <wlr/backend.h>
@@ -107,12 +108,66 @@ output_enable(struct cg_output *output)
 
 	struct wlr_output_state state = {0};
 	wlr_output_state_set_enabled(&state, true);
+	if (wlr_output->current_mode == NULL && !wl_list_empty(&wlr_output->modes)) {
+		struct wlr_output_mode *preferred_mode = wlr_output_preferred_mode(wlr_output);
+		if (preferred_mode) {
+			wlr_output_state_set_mode(&state, preferred_mode);
+		}
+		if (!wlr_output_test_state(wlr_output, &state)) {
+			struct wlr_output_mode *mode;
+			wl_list_for_each (mode, &wlr_output->modes, link) {
+				if (mode == preferred_mode) {
+					continue;
+				}
+				wlr_output_state_set_mode(&state, mode);
+				if (wlr_output_test_state(wlr_output, &state)) {
+					break;
+				}
+			}
+		}
+	}
 
 	if (wlr_output_commit_state(wlr_output, &state)) {
 		output_layout_add_auto(output);
 	}
 
 	update_output_manager_config(output->server);
+}
+
+static void output_disable(struct cg_output *output);
+
+void
+output_select_initial(struct cg_server *server, const char *preferred_name)
+{
+	if (wl_list_empty(&server->outputs)) {
+		return;
+	}
+
+	struct cg_output *chosen = NULL;
+	struct cg_output *output;
+	if (preferred_name != NULL) {
+		wl_list_for_each (output, &server->outputs, link) {
+			if (strcmp(output->wlr_output->name, preferred_name) == 0) {
+				chosen = output;
+				break;
+			}
+		}
+	}
+	if (chosen == NULL) {
+		chosen = wl_container_of(server->outputs.next, chosen, link);
+	}
+
+	wl_list_for_each (output, &server->outputs, link) {
+		output_disable(output);
+	}
+	if (!wlr_xcursor_manager_load(server->seat->xcursor_manager,
+			chosen->wlr_output->scale)) {
+		wlr_log(WLR_ERROR, "Cannot load XCursor theme for output '%s' with scale %f",
+			chosen->wlr_output->name, chosen->wlr_output->scale);
+	}
+	output_enable(chosen);
+	view_position_all(server);
+	update_output_manager_config(server);
 }
 
 static void
@@ -127,8 +182,57 @@ output_disable(struct cg_output *output)
 	wlr_log(WLR_DEBUG, "Disabling output %s", wlr_output->name);
 	struct wlr_output_state state = {0};
 	wlr_output_state_set_enabled(&state, false);
-	wlr_output_commit_state(wlr_output, &state);
+	bool disabled = wlr_output_commit_state(wlr_output, &state);
 	output_layout_remove(output);
+	if (disabled) {
+		/* Drop the old swapchain while disabled to keep the peak number
+		 * of CMA-backed scanout buffers low during single-CRTC switches. */
+		wlr_output_init_render(wlr_output, output->server->allocator,
+			output->server->renderer);
+	}
+}
+
+static void
+cancel_pending_output_restore(struct cg_server *server)
+{
+	if (server->pending_output_restore != NULL) {
+		wl_event_source_remove(server->pending_output_restore);
+		server->pending_output_restore = NULL;
+	}
+}
+
+static void
+restore_last_output(void *data)
+{
+	struct cg_server *server = data;
+	server->pending_output_restore = NULL;
+
+	if (server->output_mode != CAGE_MULTI_OUTPUT_MODE_LAST ||
+			wl_list_empty(&server->outputs)) {
+		return;
+	}
+
+	struct cg_output *prev = wl_container_of(server->outputs.next, prev, link);
+	if (!prev->wlr_output->enabled) {
+		output_enable(prev);
+	}
+	view_position_all(server);
+}
+
+static void
+schedule_output_restore(struct cg_server *server)
+{
+	cancel_pending_output_restore(server);
+
+	/* wlr_output::destroy is emitted before the backend releases its CRTC.
+	 * Re-enabling another output from inside the destroy callback fails on
+	 * single-CRTC hardware, so wait for the next event-loop idle point. */
+	server->pending_output_restore = wl_event_loop_add_idle(
+		wl_display_get_event_loop(server->wl_display),
+		restore_last_output, server);
+	if (server->pending_output_restore == NULL) {
+		wlr_log(WLR_ERROR, "Failed to schedule output restore");
+	}
 }
 
 static bool
@@ -242,9 +346,7 @@ output_destroy(struct cg_output *output)
 	if (wl_list_empty(&server->outputs) && was_nested_output) {
 		server_terminate(server);
 	} else if (server->output_mode == CAGE_MULTI_OUTPUT_MODE_LAST && !wl_list_empty(&server->outputs)) {
-		struct cg_output *prev = wl_container_of(server->outputs.next, prev, link);
-		output_enable(prev);
-		view_position_all(server);
+		schedule_output_restore(server);
 	}
 }
 
@@ -293,6 +395,21 @@ handle_new_output(struct wl_listener *listener, void *data)
 		return;
 	}
 
+	if (server->starting_outputs) {
+		return;
+	}
+
+	cancel_pending_output_restore(server);
+
+	if (server->output_mode == CAGE_MULTI_OUTPUT_MODE_LAST) {
+		struct cg_output *other;
+		wl_list_for_each (other, &server->outputs, link) {
+			if (other != output) {
+				output_disable(other);
+			}
+		}
+	}
+
 	struct wlr_output_state state = {0};
 	wlr_output_state_set_enabled(&state, true);
 	if (!wl_list_empty(&wlr_output->modes)) {
@@ -313,11 +430,6 @@ handle_new_output(struct wl_listener *listener, void *data)
 				}
 			}
 		}
-	}
-
-	if (server->output_mode == CAGE_MULTI_OUTPUT_MODE_LAST && wl_list_length(&server->outputs) > 1) {
-		struct cg_output *next = wl_container_of(output->link.next, next, link);
-		output_disable(next);
 	}
 
 	if (!wlr_xcursor_manager_load(server->seat->xcursor_manager, wlr_output->scale)) {
